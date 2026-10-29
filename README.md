@@ -17,6 +17,16 @@ installed, you can also open a **local LAN HLS play session**.
 | `javinfo-open` | Open a local play session via the **javinfo CLI** (auto-starts serve daemon; returns `play_url`). |
 | `javinfo-serve` | Control the local serve daemon: `start` / `stop` / `status` (CLI required). |
 
+Discovery, performer analytics and code resolution (read-only, return the API's
+JSON; defined in `src/endpoints.ts`):
+
+| Group | Tools |
+|-------|-------|
+| Performers | `javinfo-idols`, `javinfo-idol`, `javinfo-idol-stats`, `javinfo-idol-timeline`, `javinfo-idol-costars`, `javinfo-idol-ohlc`, `javinfo-leaderboard` |
+| Discovery | `javinfo-trending`, `javinfo-underrated`, `javinfo-similar`, `javinfo-suggest`, `javinfo-duel`, `javinfo-calendar`, `javinfo-pick`, `javinfo-for-you` |
+| Catalogue | `javinfo-genres`, `javinfo-tags`, `javinfo-studios`, `javinfo-studio`, `javinfo-series`, `javinfo-market`, `javinfo-catalogue-stats` |
+| Codes | `javinfo-resolve`, `javinfo-resolve-batch`, `javinfo-compare`, `javinfo-provenance`, `javinfo-streams` |
+
 Search first to find the code, then call `javinfo-movie` with it. On a machine
 with the CLI, call `javinfo-open` for a LAN play URL (optional player launch),
 or `javinfo-serve` to manage the daemon lifecycle.

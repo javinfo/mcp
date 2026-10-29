@@ -29,6 +29,8 @@ import {
   runJavinfoOpen,
   runJavinfoServe,
 } from "./cli.js";
+import { ENDPOINT_TOOLS, buildRequest, capText } from "./endpoints.js";
+export { ENDPOINT_TOOLS, buildRequest, capText };
 
 // Re-export for unit tests (imported from dist/index.js).
 export {
@@ -103,6 +105,35 @@ async function postJavinfo(
   if (!res.ok) {
     throw new Error(json?.message || `javinfo ${path} HTTP ${res.status}`);
   }
+  return json;
+}
+
+// GET/POST any API path. Unlike postJavinfo a 404 is surfaced as an error
+// (unknown idol/code), since these tools have no "valid miss" shape.
+async function callJavinfo(
+  baseUrl: string,
+  method: "GET" | "POST",
+  path: string,
+  params: Record<string, unknown>,
+  key: string,
+) {
+  const url = new URL(baseUrl + path);
+  if (method === "GET") for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+  const res = await fetch(url, {
+    method,
+    headers: {
+      ...(method === "POST" ? { "content-type": "application/json" } : {}),
+      "x-javinfo-key": key,
+      "user-agent": `javinfo-mcp/${VERSION}`,
+      ...ATTRIBUTION_HEADERS,
+    },
+    body: method === "POST" ? JSON.stringify(params) : undefined,
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json: any = await res.json().catch(() => undefined);
+  if (!res.ok) throw new Error(json?.message || json?.error || `javinfo ${path} HTTP ${res.status}`);
+  // A 200 HTML/empty body (proxy page) must not read as an empty result.
+  if (json === undefined) throw new Error(`javinfo ${path} returned non-JSON (HTTP ${res.status})`);
   return json;
 }
 
@@ -420,6 +451,9 @@ function createServer(key: string, baseUrl: string = DEFAULT_BASE_URL): McpServe
         "javinfo-open needs the javinfo CLI (PATH or JAVINFO_CLI); it is not a substitute for movie metadata — use it when the user wants to play/stream locally (play_url), not for magnets or fields.",
         "When offering javinfo-open, ask the user if they want to open the stream in VLC; if yes, call with with=\"vlc\" (preferred player). Other players (mpv, …) only if the user asks.",
         "javinfo-serve controls the local HLS daemon: action=start|stop|status (CLI required). open auto-starts the daemon when needed; use serve to manage lifecycle explicitly.",
+        "Discovery: javinfo-trending / -underrated / -similar / -suggest / -duel / -calendar / -pick / -for-you; catalogue: -genres / -tags / -studios / -studio / -series / -market / -catalogue-stats.",
+        "Performers: javinfo-idols (find id) → javinfo-idol (profile) / -idol-stats / -idol-timeline / -idol-costars / -idol-ohlc; plus javinfo-leaderboard.",
+        "Codes: javinfo-resolve normalizes any spelling across all indexes; -resolve-batch for lists; -compare, -provenance (which source said what), -streams (availability).",
         "Auth is env JAVINFO_API_KEY or ~/.config/javinfo/config.toml (same as the CLI).",
       ].join(" "),
     },
@@ -635,6 +669,26 @@ function createServer(key: string, baseUrl: string = DEFAULT_BASE_URL): McpServe
       }
     },
   );
+
+  for (const tool of ENDPOINT_TOOLS) {
+    server.registerTool(
+      tool.name,
+      {
+        description: tool.description,
+        annotations: { title: tool.title, ...(tool.idempotent === false ? RANDOM_HINTS : READ_HINTS) },
+        inputSchema: tool.input,
+      },
+      async (args: Record<string, unknown>) => {
+        try {
+          const { path, rest } = buildRequest(tool, args);
+          const json = await callJavinfo(baseUrl, tool.method ?? "GET", path, rest, key);
+          return { content: [{ type: "text", text: capText(json) }] };
+        } catch (err: any) {
+          return { content: [{ type: "text", text: err?.message || String(err) }], isError: true };
+        }
+      },
+    );
+  }
 
   return server;
 }
