@@ -219,7 +219,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
     name: "javinfo-resolve",
     title: "javinfo: resolve a code",
     description:
-      "Normalize any spelling of a code (ssis1, SSIS-001, ssis00001) and check it across all 5 indexes: canonical card, spelling variants tried, which indexes have it. Code lookup only, not title/actress text.",
+      "Normalize any spelling of a code (ssis1, SSIS-001, ssis00001) and check it across all 5 indexes: canonical code, spelling variants tried, which indexes have it, OG image link. Use javinfo-movie for metadata. Code lookup only, not title/actress text.",
     path: "/resolve/{code}",
     input: { code },
   },
