@@ -45,6 +45,10 @@ export function configPath(
  */
 export function parseTopLevelStrings(raw: string): JavinfoConfig {
   const out: JavinfoConfig = {};
+  // `artifacts_dir` and the legacy `card_dir` alias map to one field, so the
+  // winner cannot be "last line parsed". Give the canonical key precedence
+  // regardless of order — same rule as the env pair.
+  let fromAlias: string | undefined;
   for (const line of raw.split(/\r?\n/)) {
     const t = line.trim();
     if (!t || t.startsWith("#")) continue;
@@ -56,11 +60,14 @@ export function parseTopLevelStrings(raw: string): JavinfoConfig {
     const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
     if (key === "api_key" && val) out.apiKey = val;
     if (key === "base_url" && val) out.baseUrl = val;
-    if ((key === "artifacts_dir" || key === "card_dir") && val) out.artifactsDir = val;
+    if (key === "artifacts_dir" && val) out.artifactsDir = val;
+    if (key === "card_dir" && val) fromAlias = val;
     // Pruning knobs: 0 disables that rule.
     if (key === "artifacts_ttl_hours" && val) out.artifactsTtlHours = toNonNegativeInt(val);
     if (key === "artifacts_max_files" && val) out.artifactsMaxFiles = toNonNegativeInt(val);
   }
+  // Only fills in when artifacts_dir never appeared at all.
+  if (!out.artifactsDir && fromAlias) out.artifactsDir = fromAlias;
   return out;
 }
 
@@ -102,7 +109,10 @@ export function resolveBaseUrl(
 /**
  * Directory for tool artifacts (share cards, spilled JSON). Precedence: env
  * (JAVINFO_ARTIFACT_DIR, then the legacy JAVINFO_CARD_DIR) → config.toml
- * `artifacts_dir` (or `card_dir`) → <tmpdir>/javinfo.
+ * `artifacts_dir` (or `card_dir`) → <tmpdir>/javinfo-<uid>.
+ *
+ * The default is per-user: a shared <tmpdir>/javinfo is a predictable,
+ * world-writable path that collides between users on the same machine.
  */
 export function resolveArtifactsDir(
   env: NodeJS.ProcessEnv = process.env,
@@ -110,11 +120,24 @@ export function resolveArtifactsDir(
 ): string {
   for (const name of [ENV_ARTIFACTS_DIR, ENV_LEGACY_CARD_DIR]) {
     const fromEnv = env[name]?.trim();
-    if (fromEnv) return fromEnv;
+    if (fromEnv) return expandHome(fromEnv, home);
   }
   const fromFile = loadConfig(env, home).artifactsDir?.trim();
-  if (fromFile) return fromFile;
-  return path.join(os.tmpdir(), "javinfo");
+  if (fromFile) return expandHome(fromFile, home);
+  return defaultArtifactsDir();
+}
+
+/** Per-user default: <tmpdir>/javinfo-<uid>, or <tmpdir>/javinfo off POSIX. */
+export function defaultArtifactsDir(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  return path.join(os.tmpdir(), uid != null ? `javinfo-${uid}` : "javinfo");
+}
+
+/** Expand a leading `~` (alone, `~/…` or `~\…`) with the caller's `home`. */
+export function expandHome(dir: string, home: string = os.homedir()): string {
+  if (dir === "~") return home;
+  if (dir.startsWith("~/") || dir.startsWith("~\\")) return path.join(home, dir.slice(2));
+  return dir;
 }
 
 /** Unquoted integers are allowed for the numeric keys; anything odd is ignored. */

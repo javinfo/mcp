@@ -82,6 +82,34 @@ test("prune on a missing directory is a no-op", () => {
   });
 });
 
+test("prune with both knobs passed never reads the host config.toml", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "javinfo-prune-host-"));
+  const cfgDir = path.join(home, "javinfo");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  // Host policy would keep a single file if it were consulted.
+  fs.writeFileSync(path.join(cfgDir, "config.toml"), "artifacts_ttl_hours = 1\nartifacts_max_files = 1\n");
+
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = home;
+  try {
+    const base = root();
+    for (let i = 0; i < 5; i++) artifact(base, `slug-${i}`, "card.png", i);
+    // Explicit knobs win outright: 3 survivors, not the host's 1.
+    assert.deepEqual(pruneArtifacts({ root: base, ttlHours: 0, maxFiles: 3, now: NOW }), { removed: 2, kept: 3 });
+    fs.rmSync(base, { recursive: true, force: true });
+
+    // One knob left undefined → the host value is used for that one only.
+    const base2 = root();
+    for (let i = 0; i < 5; i++) artifact(base2, `slug-${i}`, "card.png", i);
+    assert.deepEqual(pruneArtifacts({ root: base2, ttlHours: 0, now: NOW }), { removed: 4, kept: 1 });
+    fs.rmSync(base2, { recursive: true, force: true });
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("prune defaults come from config.toml (artifacts_ttl_hours / artifacts_max_files)", async () => {
   const { resolveArtifactPrune } = await import("../dist/index.js");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "javinfo-prune-cfg-"));

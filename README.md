@@ -42,17 +42,24 @@ the smallest, scalable card.
 A tool answer larger than the 20k inline cap is **written in full** to
 `<artifacts>/<slug>/<tool>.json` instead of being truncated: the model gets a
 digest plus a `path` it can read with its file, grep or `jq` tool, so nothing is
-dropped. `javinfo-calendar` always does this — its inline form is a per-day
-summary (`count` + 20 `code`/`title` samples) with the untouched payload at
-`full`. Slug is the code / performer id / date range the call resolved to, so
-repeats overwrite rather than accumulate.
+dropped. `javinfo-calendar` always does this: its inline form is a bounded digest
+— a per-day summary (`count` + sampled `code`/`title` entries scaled to fit the
+cap, never the full records) — and the untouched payload sits at `full`, i.e.
+`<artifacts>/<from>_<to>/calendar-full.json`. Slug is the code / performer id /
+date range the call resolved to, so repeats overwrite rather than accumulate.
 
 `<artifacts>` resolves in this order:
 
-1. `JAVINFO_ARTIFACT_DIR` (or the legacy `JAVINFO_CARD_DIR`)
+1. `JAVINFO_ARTIFACT_DIR` (or the legacy `JAVINFO_CARD_DIR`, which loses to it)
 2. `artifacts_dir` in `~/.config/javinfo/config.toml` — the same file the CLI and
-   the API key use (`$XDG_CONFIG_HOME` honored); `card_dir` is accepted as an alias
-3. `$TMPDIR/javinfo`
+   the API key use (`$XDG_CONFIG_HOME` honored); `card_dir` is accepted as an
+   alias but loses to `artifacts_dir` wherever it appears in the file
+3. `$TMPDIR/javinfo-<uid>` — one directory per user, so parallel users on a
+   shared machine never write into each other's artifacts; on systems with no
+   `getuid()` (Windows) it is plain `$TMPDIR/javinfo`
+
+A leading `~` is expanded from your home directory, for the env vars and for
+`artifacts_dir`/`card_dir` (`~/artifacts`, `~/a/b`, or a bare `~`).
 
 ```toml
 # ~/.config/javinfo/config.toml

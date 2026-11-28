@@ -1,5 +1,5 @@
 import { mkdirSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { z } from "zod";
 import { resolveArtifactPrune, resolveArtifactsDir } from "./config.js";
 
@@ -18,6 +18,9 @@ export type EndpointTool = {
   method?: "GET" | "POST";
   // Tool arg to send as the `q` query param (set when the endpoint has no path param).
   queryFrom?: "id" | "code" | "name";
+  // Tool arg → exact API query param name, for params whose API name is not
+  // LLM-friendly (`range` reads as a window, `windowDays` says what it is).
+  queryRename?: Record<string, string>;
   // Post-processing before the 20k text cap. Drop blobs the model cannot read
   // (resolve's share-card markup) or compact oversized lists (calendar's
   // full-record-per-release days).
@@ -43,10 +46,68 @@ const windowDays = (def: number, min = 1, max = 365) =>
 // the default, and an env var wins over both.
 const artifactRoot = () => resolveArtifactsDir();
 
-function slugFor(args: Record<string, unknown>) {
-  const id = args.code ?? args.id ?? args.name ?? args.q ?? args.seed;
-  const range = args.from || args.to ? `${args.from ?? "start"}_${args.to ?? "now"}` : undefined;
-  return String(id ?? range ?? "latest").toLowerCase().replace(/[^a-z0-9._-]+/g, "_");
+// Longest slug we will put on disk: a query lifted verbatim into a filename must
+// not be able to hit the OS limit (ENAMETOOLONG) and fail the tool call.
+const SLUG_MAX = 120;
+
+/**
+ * Filesystem-safe slug. Everything model-supplied goes through here, so the
+ * result is allowlisted ([a-z0-9._-] only, so no `/`, `\`, NUL), never starts
+ * with a dot (`.`, `..`, `..foo` cannot become current/parent dir or a hidden
+ * file) and never long enough to break the filesystem.
+ */
+function safeSlug(raw: unknown, fallback: string): string {
+  // "" must fall back too — `??` alone does not catch an empty string.
+  const raw_ = raw === undefined || raw === null ? "" : String(raw);
+  const slug = raw_
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "_")
+    .replace(/^\.+/, "");
+  if (!slug || /^\.+$/.test(slug) || /^_+$/.test(slug)) return fallback;
+  return slug.length > SLUG_MAX ? slug.slice(0, SLUG_MAX) : slug;
+}
+
+/**
+ * Every artifact write is confined to <artifacts_dir>/<slug>/…: resolve both
+ * sides and refuse anything that climbs out. Slug sanitation already blocks
+ * traversal — this is the belt-and-braces check all writes go through.
+ */
+function assertInsideRoot(target: string): string {
+  const root = resolve(artifactRoot());
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  const resolved = resolve(target);
+  if (!resolved.startsWith(prefix))
+    throw new Error(`refusing to write outside the artifacts dir: ${resolved}`);
+  return resolved;
+}
+
+/** Create <root>/<slug> 0700 after the containment check; returns the directory. */
+function makeArtifactDir(dir: string): string {
+  const root = resolve(artifactRoot());
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const target = assertInsideRoot(dir);
+  mkdirSync(target, { recursive: true, mode: 0o700 });
+  return target;
+}
+
+function slugFor(args: Record<string, unknown>): string {
+  let stem: string;
+  if (args.a !== undefined || args.b !== undefined) {
+    // compare: two subjects must not share (and clobber) one `latest` file.
+    stem = `${safeSlug(args.a, "a")}_vs_${safeSlug(args.b, "b")}`;
+  } else if (Array.isArray(args.codes)) {
+    // resolve-batch: a different set of codes is a different result.
+    stem = `batch_${args.codes.length}_${safeSlug(args.codes[0], "empty")}`;
+  } else {
+    const id = [args.code, args.id, args.name, args.q, args.seed].find((v) => v != null && String(v).trim() !== "");
+    const range = args.from || args.to ? `${args.from ?? "start"}_${args.to ?? "now"}` : null;
+    stem = safeSlug(id, range ? safeSlug(range, "latest") : "latest");
+  }
+  // Page 2 of a listing must not overwrite page 1's spill.
+  const page = typeof args.page === "number" && args.page > 1 ? `_p${Math.trunc(args.page)}` : "";
+  // Compound stems (a_vs_b, batch_N_code) can add up past the filename budget.
+  return `${stem.length > SLUG_MAX ? stem.slice(0, SLUG_MAX) : stem}${page}`;
 }
 
 // Artifacts accumulate (a card is ~800 KB), so every write opportunistically
@@ -62,7 +123,12 @@ export function pruneArtifacts(
 ): { removed: number; kept: number } {
   const root = opts.root ?? artifactRoot();
   const now = opts.now ?? Date.now();
-  const cfg = resolveArtifactPrune();
+  // Only pay for the config.toml read when the caller left a knob to the host
+  // policy; callers/tests passing both must not touch ~/.config/javinfo.
+  const cfg =
+    opts.ttlHours === undefined || opts.maxFiles === undefined
+      ? resolveArtifactPrune()
+      : { ttlHours: 0, maxFiles: 0 };
   const ttlHours = opts.ttlHours ?? cfg.ttlHours;
   const maxFiles = opts.maxFiles ?? cfg.maxFiles;
 
@@ -120,12 +186,14 @@ export function pruneArtifacts(
   }
 
   // Drop directories the pruning emptied (best-effort; non-empty ones stay).
-  const dirs = new Set(files.map((f) => f.dir));
-  for (const dir of dirs) {
-    try {
-      rmdirSync(dir);
-    } catch {
-      // still has files — expected
+  // Nothing was removed → nothing can be empty → skip the syscalls entirely.
+  if (removed > 0) {
+    for (const dir of new Set(files.map((f) => f.dir))) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // still has files — expected
+      }
     }
   }
   return { removed, kept: survivors.length };
@@ -143,36 +211,73 @@ function maybePruneArtifacts() {
 }
 
 // Deterministic per (slug, tool) so repeats overwrite instead of piling up files.
-function writeArtifact(toolName: string, args: Record<string, unknown>, text: string) {
+// `stem` overrides the file name for payloads that need their own slot (a full
+// calendar next to the compacted one).
+function writeArtifact(
+  toolName: string,
+  args: Record<string, unknown>,
+  text: string,
+  opts: { stem?: string } = {},
+): string {
   const dir = join(artifactRoot(), slugFor(args));
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, `${toolName.replace(/^javinfo-/, "")}.json`);
-  writeFileSync(file, text);
+  makeArtifactDir(dir);
+  const file = assertInsideRoot(join(dir, `${opts.stem ?? toolName.replace(/^javinfo-/, "")}.json`));
+  writeFileSync(file, text, { mode: 0o600 });
   maybePruneArtifacts();
   return file;
 }
 
 const clipStr = (s: string, max: number) => (s.length <= max ? s : `${s.slice(0, max)}…`);
 
+// The digest goes back inline, so it is bounded: a huge payload must not build a
+// digest that is itself larger than the cap the digest exists to stay under.
+const DIGEST_MAX_DEPTH = 3;
+const DIGEST_MAX_KEYS = 30;
+const DIGEST_MAX_STR = 160;
+
 // Enough structure for the model to know what it is missing and where to look.
-function digest(json: any): any {
-  if (Array.isArray(json)) return { type: "array", length: json.length, first: digest(json[0]) };
+function digest(json: any, depth = 0): any {
+  const keysOf = (o: object) => Object.keys(o).slice(0, DIGEST_MAX_KEYS);
+  if (Array.isArray(json)) {
+    if (depth >= DIGEST_MAX_DEPTH) return `array[${json.length}]`;
+    return { type: "array", length: json.length, first: digest(json[0], depth + 1) };
+  }
   if (json && typeof json === "object") {
+    if (depth >= DIGEST_MAX_DEPTH) return `object{${keysOf(json).join(",")}}`;
+    const entries = Object.entries(json);
+    const shown = entries.slice(0, DIGEST_MAX_KEYS);
     const shape: Record<string, unknown> = {};
     const firstOfEachArray: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(json)) {
+    for (const [k, v] of shown) {
       if (Array.isArray(v)) {
         shape[k] = `array[${v.length}]`;
-        if (v.length) firstOfEachArray[k] = digest(v[0]);
-      } else if (v && typeof v === "object") shape[k] = `object{${Object.keys(v).join(",")}}`;
-      else if (typeof v === "string") shape[k] = clipStr(v, 160);
+        if (v.length) firstOfEachArray[k] = digest(v[0], depth + 1);
+      } else if (v && typeof v === "object") shape[k] = `object{${keysOf(v).join(",")}}`;
+      else if (typeof v === "string") shape[k] = clipStr(v, DIGEST_MAX_STR);
       else shape[k] = v;
     }
-    const out: Record<string, unknown> = { type: "object", keys: Object.keys(json), shape };
+    const out: Record<string, unknown> = { type: "object", keys: keysOf(json), shape };
     if (Object.keys(firstOfEachArray).length) out.firstOfEachArray = firstOfEachArray;
+    if (entries.length > shown.length) out._omittedKeys = entries.length - shown.length;
     return out;
   }
+  if (typeof json === "string") return clipStr(json, DIGEST_MAX_STR);
   return json;
+}
+
+const shellQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** A read hint that matches the payload's real top-level shape, shell-quoted. */
+function peekHint(json: unknown, file: string): string {
+  const quoted = shellQuote(file);
+  const jqPath = (k: string) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? `.${k}` : `.[${JSON.stringify(k)}]`);
+  if (Array.isArray(json)) return `jq '.[0]' ${quoted}`;
+  if (json && typeof json === "object") {
+    const arrayKey = Object.keys(json).find((k) => Array.isArray((json as any)[k]) && (json as any)[k].length);
+    if (arrayKey) return `jq ${shellQuote(`${jqPath(arrayKey)}[0]`)} ${quoted}`;
+    if (Object.keys(json).length) return `jq 'keys' ${quoted}`;
+  }
+  return `head -c 2000 ${quoted}`;
 }
 
 export function fitText(toolName: string, args: Record<string, unknown>, json: unknown): string {
@@ -180,13 +285,22 @@ export function fitText(toolName: string, args: Record<string, unknown>, json: u
   if (text.length <= MAX_TEXT) return text;
   try {
     const file = writeArtifact(toolName, args, text);
-    return [
-      `[FULL RESULT ON DISK: ${text.length} chars, over the ${MAX_TEXT} inline cap — nothing was dropped]`,
+    // True bytes on disk, not chars: the model picks a read strategy from this.
+    const spill = { path: file, bytes: Buffer.byteLength(text, "utf8"), chars: text.length };
+    const header = [
+      `[FULL RESULT ON DISK: ${text.length} chars (${spill.bytes} bytes), over the ${MAX_TEXT} inline cap — nothing was dropped]`,
       `path: ${file}`,
-      `Read or grep that file for the complete JSON (e.g. jq '.days[0]' '${file}'). The digest below is a summary.`,
+      `Read or grep that file for the complete JSON (e.g. ${peekHint(json, file)}). The digest below is a summary.`,
       ``,
-      JSON.stringify({ spilled: { path: file, bytes: text.length }, digest: digest(json) }),
+      ``,
     ].join("\n");
+    // The notice must fit too: fall back to the bare location if the digest is
+    // still too big for the payload it summarises.
+    for (const payload of [{ spilled: spill, digest: digest(json) }, { spilled: spill }]) {
+      const notice = `${header}${JSON.stringify(payload)}`;
+      if (notice.length <= MAX_TEXT) return notice;
+    }
+    return `${header}${JSON.stringify({ spilled: spill })}`.slice(0, MAX_TEXT);
   } catch {
     // Cannot write (read-only tmp): fall back to truncating as before.
     return capText(json);
@@ -199,19 +313,51 @@ export function fitText(toolName: string, args: Record<string, unknown>, json: u
 const CAL_SAMPLE = 20;
 function compactCalendar(json: any) {
   if (!json || typeof json !== "object") return json;
-  const compact = {
+  const days: any[] = Array.isArray(json.days) ? json.days : [];
+  const build = (sample: number, titleMax: number) => ({
     ...json,
-    note: `days summarise the first ${CAL_SAMPLE} releases as code+title; the full payload (every release, every day) is at \`full\`; javinfo-movie for one record`,
-    days: (json.days ?? []).map((d: any) => ({
-      date: d.date,
-      count: d.count,
-      releases: (d.releases ?? [])
-        .slice(0, CAL_SAMPLE)
-        .map((r: any) => ({ code: r.code, title: r.title ?? r.titleJa ?? null })),
+    note: `days summarise the first ${sample} releases as code+title; the full payload (every release, every day) is at \`full\`; javinfo-movie for one record`,
+    days: days.map((d: any) => ({
+      date: d?.date,
+      count: d?.count,
+      releases: (Array.isArray(d?.releases) ? d.releases : []).slice(0, sample).map((r: any) => {
+        const title = r?.title ?? r?.titleJa ?? null;
+        return {
+          code: r?.code,
+          title: typeof title === "string" && titleMax ? clipStr(title, titleMax) : title,
+        };
+      }),
     })),
-  };
+  });
+
+  // The compact view is what the model reads inline, so it must fit the cap on
+  // its own: a 30-day range overflows even a 20-release sample. Shrink the
+  // per-day sample, then clip titles, until it fits — leave room for `full`.
+  const budget = MAX_TEXT - 512;
+  const caps: { sample: number; titleMax: number }[] = [];
+  for (let sample = CAL_SAMPLE; sample > 0; sample = Math.floor(sample / 2)) caps.push({ sample, titleMax: 0 });
+  for (const titleMax of [120, 60, 30]) caps.push({ sample: 1, titleMax });
+
+  let compact = build(1, 30);
+  for (const cap of caps) {
+    compact = build(cap.sample, cap.titleMax);
+    if (JSON.stringify(compact).length <= budget) break;
+  }
+  if (JSON.stringify(compact).length > budget) {
+    // Very long range with fat days: keep date + count, point at `full`.
+    compact = {
+      ...json,
+      note: "days list date+count only; the full payload (every release, every day) is at `full`; javinfo-movie for one record",
+      days: days.map((d: any) => ({ date: d?.date, count: d?.count })),
+    } as any;
+  }
+
   try {
-    const full = writeArtifact("javinfo-calendar", { from: json.from, to: json.to }, JSON.stringify(json));
+    // Distinct stem on purpose: fitText may still spill the compacted view to
+    // calendar.json, and it must never clobber this untouched payload.
+    const full = writeArtifact("javinfo-calendar", { from: json.from, to: json.to }, JSON.stringify(json), {
+      stem: "calendar-full",
+    });
     return { ...compact, full };
   } catch {
     return compact;
@@ -223,12 +369,22 @@ function compactCalendar(json: any) {
 // clients that render images can display the file. Decode it to
 // <artifact>/<code>/card.<ext> and hand back the path plus a ready markdown image
 // so the answer shows the card instead of a wall of base64.
+// Only these formats are ever written, and the extension comes from this table —
+// never from the model's string — so `card.format` cannot steer the path.
+const CARD_FORMATS = new Map<string, string>([
+  ["png", "png"],
+  ["jpg", "jpeg"],
+  ["jpeg", "jpeg"],
+  ["svg", "svg"],
+]);
+
 function persistCard(json: any) {
   if (!json || typeof json !== "object" || !json.card) return json;
   const { card, ...rest } = json;
   const format = String(card.format || "png").toLowerCase();
-  const ext = format === "jpg" ? "jpeg" : format;
   const meta = { format, mime: card.mime };
+  const ext = CARD_FORMATS.get(format);
+  if (!ext) return { ...rest, card: { ...meta, error: `unsupported card format: ${format}` } };
   try {
     const dataUri = String(card.dataUri || "");
     const comma = dataUri.indexOf(",");
@@ -237,14 +393,16 @@ function persistCard(json: any) {
     const bytes = dataUri.slice(0, comma).includes(";base64")
       ? Buffer.from(payload, "base64")
       : Buffer.from(decodeURIComponent(payload), "utf8");
-    // Keep the code filesystem-safe; fall back to the raw input spelling.
-    const slug = String(json.code ?? json.input ?? "card").toLowerCase().replace(/[^a-z0-9._-]+/g, "_");
-    const dir = join(artifactRoot(), slug);
-    mkdirSync(dir, { recursive: true });
-    const file = join(dir, `card.${ext}`);
-    writeFileSync(file, bytes);
+    // Keep the code filesystem-safe; "" / "." / ".." fall back instead of escaping.
+    const subject = json.code != null && String(json.code).trim() !== "" ? json.code : json.input;
+    const dir = join(artifactRoot(), safeSlug(subject, "card"));
+    makeArtifactDir(dir);
+    const file = assertInsideRoot(join(dir, `card.${ext}`));
+    writeFileSync(file, bytes, { mode: 0o600 });
     maybePruneArtifacts();
-    return { ...rest, card: { ...meta, bytes: bytes.length, path: file, markdown: `![card](${file})` } };
+    // CommonMark needs <> around a destination containing spaces or parens.
+    const markdown = /[\s()]/.test(file) ? `![card](<${file}>)` : `![card](${file})`;
+    return { ...rest, card: { ...meta, bytes: bytes.length, path: file, markdown } };
   } catch (err: any) {
     // A read-only or missing tmp dir must not fail the lookup.
     return { ...rest, card: { ...meta, error: `could not write card: ${err?.message || err}` } };
@@ -321,6 +479,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
       windowDays: windowDays(90, 7),
       num: num(20, 100),
     },
+    queryRename: { windowDays: "range" },
   },
   {
     name: "javinfo-market",
@@ -340,6 +499,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
     description: "What's hot: recent titles ranked by recency × rating × metadata completeness. Optional genre filter.",
     path: "/discover/trending",
     input: { windowDays: windowDays(30), genre: z.string().optional().describe("genre filter, e.g. Creampie"), num: num(20) },
+    queryRename: { windowDays: "range" },
   },
   {
     name: "javinfo-underrated",
@@ -384,8 +544,10 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
       "Releases bucketed by day between two dates (YYYY-MM-DD, default today through +30 days). Each day carries the release count and the first 20 codes+titles only — full records would overflow the output cap; fetch details with javinfo-movie.",
     path: "/discover/calendar",
     input: {
-      from: z.string().optional().describe("start date YYYY-MM-DD"),
-      to: z.string().optional().describe("end date YYYY-MM-DD"),
+      // The API validates `z.iso.date()`: a slashed or dotted date is a 400, so
+      // reject it here with the format named instead of round-tripping.
+      from: z.iso.date().optional().describe("start date YYYY-MM-DD"),
+      to: z.iso.date().optional().describe("end date YYYY-MM-DD"),
     },
     transform: compactCalendar,
   },
@@ -402,6 +564,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
     description: "Most common tags among recent releases in a window.",
     path: "/discover/tags",
     input: { windowDays: windowDays(30), num: num(30, 100) },
+    queryRename: { windowDays: "range" },
   },
   {
     name: "javinfo-studios",
@@ -409,6 +572,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
     description: "Studios ranked by release count in a window.",
     path: "/discover/studios",
     input: { windowDays: windowDays(365, 30, 3650), num: num(30, 100) },
+    queryRename: { windowDays: "range" },
   },
   {
     name: "javinfo-studio",
@@ -436,6 +600,10 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
       genre: z.string().optional(),
       performer: z.string().optional(),
       studio: z.string().optional(),
+      censored: z
+        .enum(["censored", "uncensored"])
+        .optional()
+        .describe("pool: censored (r18/DMM, default) or uncensored (javbus)"),
       num: num(10),
     },
     idempotent: false,
@@ -511,7 +679,7 @@ export const ENDPOINT_TOOLS: EndpointTool[] = [
 
 /** Splits args into the filled path and the remaining query/body params. */
 export function buildRequest(
-  tool: Pick<EndpointTool, "path" | "queryFrom">,
+  tool: Pick<EndpointTool, "path" | "queryFrom" | "queryRename">,
   args: Record<string, unknown>,
 ): { path: string; rest: Record<string, unknown> } {
   const rest = { ...args };
@@ -528,6 +696,14 @@ export function buildRequest(
       throw new Error(`invalid ${tool.queryFrom}: ${JSON.stringify(v)}`);
     rest.q = v;
     delete rest[tool.queryFrom];
+  }
+  // Rename before the undefined sweep: an unset arg sets no target key, so the
+  // API sees its own default rather than an empty value.
+  for (const [from, to] of Object.entries(tool.queryRename ?? {})) {
+    if (!(from in rest)) continue;
+    const v = rest[from];
+    delete rest[from];
+    if (v !== undefined) rest[to] = v;
   }
   for (const k of Object.keys(rest)) if (rest[k] === undefined) delete rest[k];
   return { path, rest };
