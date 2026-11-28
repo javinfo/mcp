@@ -5,10 +5,20 @@ import path from "node:path";
 export const DEFAULT_BASE_URL = "https://api.javinfo.dev";
 export const ENV_API_KEY = "JAVINFO_API_KEY";
 export const ENV_BASE_URL = "JAVINFO_BASE_URL";
+// Where cards and oversized answers are written. ENV_ARTIFACTS_DIR wins, then
+// config.toml `artifacts_dir`; ENV_LEGACY_CARD_DIR is the older name.
+export const ENV_ARTIFACTS_DIR = "JAVINFO_ARTIFACT_DIR";
+export const ENV_LEGACY_CARD_DIR = "JAVINFO_CARD_DIR";
+
+export const DEFAULT_ARTIFACT_TTL_HOURS = 24;
+export const DEFAULT_ARTIFACT_MAX_FILES = 200;
 
 export type JavinfoConfig = {
   apiKey?: string;
   baseUrl?: string;
+  artifactsDir?: string;
+  artifactsTtlHours?: number;
+  artifactsMaxFiles?: number;
 };
 
 /** Config dir: $XDG_CONFIG_HOME/javinfo or ~/.config/javinfo (CLI parity). */
@@ -29,8 +39,9 @@ export function configPath(
 }
 
 /**
- * Read top-level string keys only (before the first `[table]`).
- * Matches CLI keys: api_key, base_url.
+ * Read top-level scalars only (before the first `[table]`).
+ * Matches CLI keys: api_key, base_url, artifacts_dir, artifacts_ttl_hours,
+ * artifacts_max_files.
  */
 export function parseTopLevelStrings(raw: string): JavinfoConfig {
   const out: JavinfoConfig = {};
@@ -38,12 +49,17 @@ export function parseTopLevelStrings(raw: string): JavinfoConfig {
     const t = line.trim();
     if (!t || t.startsWith("#")) continue;
     if (t.startsWith("[")) break;
-    const m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/);
+    // Quoted strings, or a bare TOML scalar (integers for the prune knobs).
+    const m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))\s*(?:#.*)?$/);
     if (!m) continue;
     const key = m[1];
-    const val = (m[2] ?? m[3] ?? "").trim();
+    const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
     if (key === "api_key" && val) out.apiKey = val;
     if (key === "base_url" && val) out.baseUrl = val;
+    if ((key === "artifacts_dir" || key === "card_dir") && val) out.artifactsDir = val;
+    // Pruning knobs: 0 disables that rule.
+    if (key === "artifacts_ttl_hours" && val) out.artifactsTtlHours = toNonNegativeInt(val);
+    if (key === "artifacts_max_files" && val) out.artifactsMaxFiles = toNonNegativeInt(val);
   }
   return out;
 }
@@ -81,6 +97,45 @@ export function resolveBaseUrl(
   const fromFile = loadConfig(env, home).baseUrl?.trim();
   if (fromFile) return fromFile.replace(/\/+$/, "");
   return DEFAULT_BASE_URL;
+}
+
+/**
+ * Directory for tool artifacts (share cards, spilled JSON). Precedence: env
+ * (JAVINFO_ARTIFACT_DIR, then the legacy JAVINFO_CARD_DIR) → config.toml
+ * `artifacts_dir` (or `card_dir`) → <tmpdir>/javinfo.
+ */
+export function resolveArtifactsDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): string {
+  for (const name of [ENV_ARTIFACTS_DIR, ENV_LEGACY_CARD_DIR]) {
+    const fromEnv = env[name]?.trim();
+    if (fromEnv) return fromEnv;
+  }
+  const fromFile = loadConfig(env, home).artifactsDir?.trim();
+  if (fromFile) return fromFile;
+  return path.join(os.tmpdir(), "javinfo");
+}
+
+/** Unquoted integers are allowed for the numeric keys; anything odd is ignored. */
+function toNonNegativeInt(raw: string): number | undefined {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
+/**
+ * Prune policy for tool artifacts: drop anything older than `ttlHours`, then keep
+ * only the newest `maxFiles`. 0 disables a rule. Defaults: 24h / 200 files.
+ */
+export function resolveArtifactPrune(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = os.homedir(),
+): { ttlHours: number; maxFiles: number } {
+  const cfg = loadConfig(env, home);
+  return {
+    ttlHours: cfg.artifactsTtlHours ?? DEFAULT_ARTIFACT_TTL_HOURS,
+    maxFiles: cfg.artifactsMaxFiles ?? DEFAULT_ARTIFACT_MAX_FILES,
+  };
 }
 
 /**

@@ -13,6 +13,8 @@ import {
   mergeApiKeyIntoToml,
   parseTopLevelStrings,
   resolveApiKey,
+  resolveArtifactPrune,
+  resolveArtifactsDir,
   resolveBaseUrl,
   seedApiKeyFromEnv,
 } from "./config.js";
@@ -29,8 +31,8 @@ import {
   runJavinfoOpen,
   runJavinfoServe,
 } from "./cli.js";
-import { ENDPOINT_TOOLS, buildRequest, capText } from "./endpoints.js";
-export { ENDPOINT_TOOLS, buildRequest, capText };
+import { ENDPOINT_TOOLS, buildRequest, capText, fitText, pruneArtifacts } from "./endpoints.js";
+export { ENDPOINT_TOOLS, buildRequest, capText, fitText, pruneArtifacts };
 
 // Re-export for unit tests (imported from dist/index.js).
 export {
@@ -41,6 +43,8 @@ export {
   mergeApiKeyIntoToml,
   parseTopLevelStrings,
   resolveApiKey,
+  resolveArtifactPrune,
+  resolveArtifactsDir,
   resolveBaseUrl,
   seedApiKeyFromEnv,
   CLI_INSTALL_HINT,
@@ -454,6 +458,7 @@ function createServer(key: string, baseUrl: string = DEFAULT_BASE_URL): McpServe
         "Discovery: javinfo-trending / -underrated / -similar / -suggest / -duel / -calendar / -pick / -for-you; catalogue: -genres / -tags / -studios / -studio / -series / -market / -catalogue-stats.",
         "Performers: javinfo-idols (find id) → javinfo-idol (profile) / -idol-stats / -idol-timeline / -idol-costars / -idol-ohlc; plus javinfo-leaderboard.",
         "Codes: javinfo-resolve normalizes any spelling across all indexes; -resolve-batch for lists; -compare, -provenance (which source said what), -streams (availability).",
+        "javinfo-resolve also saves the share card image and returns card.path / card.markdown — if you can render images, show the user ![card](path) rather than describing it; never paste the base64.",
         "Auth is env JAVINFO_API_KEY or ~/.config/javinfo/config.toml (same as the CLI).",
       ].join(" "),
     },
@@ -682,7 +687,7 @@ function createServer(key: string, baseUrl: string = DEFAULT_BASE_URL): McpServe
         try {
           const { path, rest } = buildRequest(tool, args);
           const json = await callJavinfo(baseUrl, tool.method ?? "GET", path, rest, key);
-          return { content: [{ type: "text", text: capText(json) }] };
+          return { content: [{ type: "text", text: fitText(tool.name, args, tool.transform?.(json) ?? json) }] };
         } catch (err: any) {
           return { content: [{ type: "text", text: err?.message || String(err) }], isError: true };
         }

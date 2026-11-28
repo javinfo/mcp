@@ -31,6 +31,44 @@ Search first to find the code, then call `javinfo-movie` with it. On a machine
 with the CLI, call `javinfo-open` for a LAN play URL (optional player launch),
 or `javinfo-serve` to manage the daemon lifecycle.
 
+`javinfo-resolve` decodes the share card the API returns as a base64 data URI
+(~1 MB) and writes it to `<artifacts>/<code>/card.<png|jpeg|svg>`. The response
+carries `card.path` and a ready `card.markdown`, so a client that renders images
+can show the card itself instead of a wall of base64. Pass `format: "svg"` for
+the smallest, scalable card.
+
+### Artifacts on disk
+
+A tool answer larger than the 20k inline cap is **written in full** to
+`<artifacts>/<slug>/<tool>.json` instead of being truncated: the model gets a
+digest plus a `path` it can read with its file, grep or `jq` tool, so nothing is
+dropped. `javinfo-calendar` always does this — its inline form is a per-day
+summary (`count` + 20 `code`/`title` samples) with the untouched payload at
+`full`. Slug is the code / performer id / date range the call resolved to, so
+repeats overwrite rather than accumulate.
+
+`<artifacts>` resolves in this order:
+
+1. `JAVINFO_ARTIFACT_DIR` (or the legacy `JAVINFO_CARD_DIR`)
+2. `artifacts_dir` in `~/.config/javinfo/config.toml` — the same file the CLI and
+   the API key use (`$XDG_CONFIG_HOME` honored); `card_dir` is accepted as an alias
+3. `$TMPDIR/javinfo`
+
+```toml
+# ~/.config/javinfo/config.toml
+api_key = "jvi_…"
+artifacts_dir = "/var/cache/javinfo"   # optional
+artifacts_ttl_hours = 24               # optional, 0 disables age pruning
+artifacts_max_files = 200              # optional, 0 disables count pruning
+```
+
+Artifacts are pruned on write (at most every 10 minutes, never fatal to the
+call): anything older than `artifacts_ttl_hours` (default 24) goes first, then
+only the newest `artifacts_max_files` (default 200) are kept, and directories the
+pruning empties are removed. Only `<artifacts>/<slug>/<file>` with a known
+extension (`.json`, `.png`, `.jpg`, `.jpeg`, `.svg`) is ever touched, so pointing
+`artifacts_dir` at a shared directory is safe.
+
 `providers` picks where the data comes from:
 
 - `fanza`, `dmm` — metadata (also do free-text search)

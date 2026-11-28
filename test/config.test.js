@@ -14,6 +14,7 @@ const {
   resolveBaseUrl,
   seedApiKeyFromEnv,
   mergeApiKeyIntoToml,
+  resolveArtifactsDir,
   DEFAULT_BASE_URL,
 } = await import("../dist/index.js");
 
@@ -114,4 +115,30 @@ test("seedApiKeyFromEnv writes only when file key empty", () => {
 
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(home2, { recursive: true, force: true });
+});
+
+test("artifacts dir: env wins over config.toml, config wins over tmpdir", () => {
+  const home = tempHome();
+  const dir = path.join(home, ".config", "javinfo");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "config.toml"), 'artifacts_dir = "/srv/javinfo-artifacts"\n');
+
+  // config.toml key is used when no env override
+  assert.equal(resolveArtifactsDir({}, home), "/srv/javinfo-artifacts");
+  // env wins over the file
+  assert.equal(resolveArtifactsDir({ JAVINFO_ARTIFACT_DIR: "/tmp/env-art" }, home), "/tmp/env-art");
+  // legacy env name still honored (one release of grace) but loses to the new one
+  assert.equal(resolveArtifactsDir({ JAVINFO_CARD_DIR: "/tmp/legacy" }, home), "/tmp/legacy");
+  assert.equal(
+    resolveArtifactsDir({ JAVINFO_ARTIFACT_DIR: "/tmp/new", JAVINFO_CARD_DIR: "/tmp/legacy" }, home),
+    "/tmp/new",
+  );
+  // nothing configured anywhere -> tmpdir default
+  assert.equal(resolveArtifactsDir({}, tempHome()), path.join(os.tmpdir(), "javinfo"));
+});
+
+test("parseTopLevelStrings reads artifacts_dir (and card_dir alias) before tables", () => {
+  assert.equal(parseTopLevelStrings('artifacts_dir = "/srv/a"').artifactsDir, "/srv/a");
+  assert.equal(parseTopLevelStrings('card_dir = "/srv/b"').artifactsDir, "/srv/b");
+  assert.equal(parseTopLevelStrings('[players]\nartifacts_dir = "/x"').artifactsDir, undefined);
 });
