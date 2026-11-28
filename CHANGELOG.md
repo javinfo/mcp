@@ -1,5 +1,18 @@
 
 
+# [0.8.0](https://github.com/javinfo/mcp/compare/0.7.2...0.8.0) (2026-11-28)
+
+
+### Bug Fixes
+
+* **endpoints:** address tools via ?q= and keep big answers on disk ([f0e4a88](https://github.com/javinfo/mcp/commit/f0e4a88d71da51e330f43bfb427f485d0daff895))
+* **endpoints:** confine artifact writes, map windowDays, and fix calendar spill ([517d750](https://github.com/javinfo/mcp/commit/517d750534ddae8f41dcd18101f30d68cb05e8fc))
+
+
+### Features
+
+* add discovery, analytics and resolve tools ([242ec96](https://github.com/javinfo/mcp/commit/242ec964fa8165678db7249b525502e144f95b53))
+
 ## [0.7.2](https://github.com/javinfo/mcp/compare/0.7.1...0.7.2) (2026-09-22)
 
 
